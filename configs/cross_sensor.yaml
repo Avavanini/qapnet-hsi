@@ -1,0 +1,8 @@
+# E5: train on AVIRIS scenes, test on ROSIS. Swap the two lists for the reverse direction.
+train_scenes: [indian_pines, salinas, ksc]
+test_scenes: [pavia_university]
+out_dir: runs/aviris_to_rosis
+methods: [qubo, fixed, gumbel]
+G: 16
+k: 4
+k_shot: 5

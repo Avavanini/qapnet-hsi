@@ -1,0 +1,13 @@
+# Earlier QAP-Net project, kept on disk only
+_archive_qapnet/
+.claude/
+# Data, runs and caches
+data/
+runs/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+.venv/
+*.pt
+*.log

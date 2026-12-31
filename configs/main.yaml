@@ -1,0 +1,11 @@
+# The main comparison of the proposal (E2, E3). Change k_shot to 5 or 10 for the other settings.
+train_scenes: [chikusei, houston2013]
+test_scenes: [indian_pines, pavia_university, salinas, ksc]
+out_dir: runs/main_1shot
+G: 16
+k: 4
+omega: 2
+n_way: 5
+k_shot: 1
+train_episodes: 5000
+test_episodes: 1000
