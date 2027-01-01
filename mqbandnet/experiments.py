@@ -16,7 +16,7 @@ from .episodes import EpisodeSampler
 from .grouping import GroupedScene, group_scene, pca_scene
 from .m3bs import M3BS, M3BSConfig, best_groups
 from .model import ModelConfig, MQBandNet, SceneTensors
-from .published import PUBLISHED, audit_scene
+from .published import audit_scene, make_published
 from .qubo import Qubo, gap_closed
 from .scenes import load_scene
 from .solvers import QAOA, make_solver, solve_exact
@@ -78,6 +78,11 @@ METHODS = {
     "all_groups": (dict(selector="all"), "groups"),
     "all_bands": (dict(selector="all"), "bands"),
     "pca": (dict(selector="all"), "pca"),
+    # fixes for a QUBO that hardly adapts, chosen on training scenes only
+    "qubo_scaled": (dict(selector="qubo", scale_h=True), "groups"),
+    "qubo_explore": (dict(selector="qubo", explore=1.0), "groups"),
+    "qubo_scaled_explore": (dict(selector="qubo", scale_h=True, explore=1.0), "groups"),
+    "gumbel_explore": (dict(selector="gumbel", explore=1.0), "groups"),
     # ablations (E6)
     "qubo_no_code": (dict(selector="qubo", use_code=False), "groups"),
     "qubo_reinforce": (dict(selector="qubo", estimator="reinforce"), "groups"),
@@ -399,7 +404,7 @@ def published_audit(cfg: Config, method: str, runs: int = 5, settings: dict | No
     The interval is over runs, not episodes: episodes of one run share their labelled pixels. Results are
     written after every scene, and a repeated call continues a stopped one with the same settings.
     """
-    ws, model = Workspace(cfg), PUBLISHED[method](**(settings or {}))
+    ws, model = Workspace(cfg), make_published(method, settings or {})
     name_out = f"audit_{method}_{cfg.k_shot}shot.json"
     path, done = Path(cfg.out_dir) / name_out, {}
     same = json.loads(json.dumps({"config": asdict(cfg), "settings": asdict(model)}))

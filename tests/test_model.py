@@ -113,3 +113,30 @@ def test_solver_can_be_swapped_at_test_time(setup):
     a = model.select(eps[0], scene, np.random.default_rng(0))
     b = model.select(eps[0], scene, np.random.default_rng(0), solver=make_solver("sa", 3000))
     torch.testing.assert_close(a, b)
+
+
+def test_scaled_h_is_standardised_and_keeps_the_ranking():
+    """Scaling must not change which subsets are best when there is no pair term."""
+    from mqbandnet.episodes import EpisodeSampler
+    from mqbandnet.grouping import group_scene
+    from mqbandnet.scenes import synthetic_scene
+
+    scene = synthetic_scene(seed=2)
+    tensors = SceneTensors(group_scene(scene, 8), 9)
+    ep = EpisodeSampler(scene.gt, 5, 3, 15, min_count=20).sample(np.random.default_rng(0))
+    torch.manual_seed(0)
+    plain = MQBandNet(ModelConfig(k=3))
+    scaled = MQBandNet(ModelConfig(k=3, scale_h=True))
+    scaled.load_state_dict(plain.state_dict())
+    a, b = plain.coefficients(ep, tensors)[0].detach(), scaled.coefficients(ep, tensors)[0].detach()
+    assert b.mean().abs() < 1e-5 and abs(b.std().item() - 1) < 1e-3
+    assert a.argsort().tolist() == b.argsort().tolist()
+
+
+@pytest.mark.parametrize("selector", ["qubo", "gumbel"])
+def test_exploration_trains_the_encoder_but_not_the_generator(selector):
+    model = MQBandNet(ModelConfig(k=3, selector=selector, explore=2.0))
+    losses = torch.tensor([1.0, 2.0, 4.0, 6.0])
+    assert model._explored(losses, 2).item() == pytest.approx(3 + 2 * 5)
+    x = model._random_subsets(torch.zeros(8), np.random.default_rng(0))
+    assert x.shape == (4, 8) and (x.sum(1) == 3).all() and not x.requires_grad

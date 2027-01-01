@@ -281,12 +281,14 @@ class M3BS:
                 (log_lambda.exp() @ losses - 0.5 * log_lambda.sum()).backward()
                 for k, p in params.items():
                     p.grad = fast[k].grad if p.grad is None else p.grad + fast[k].grad
-                shown.append(losses.detach())
+                picked = logits.detach().mean(0).topk(task["m"]).indices
+                shown.append(torch.cat([losses.detach(), task["label"][picked].mean()[None]]))
             opt.step()
             schedule.step()
             if (epoch + 1) % max(cfg.epochs // 4, 1) == 0:
-                bands, classes = torch.stack(shown).mean(0).tolist()
-                log(f"  m3bs {epoch + 1}/{cfg.epochs} band loss {bands:.3f} class loss {classes:.3f}")
+                bands, classes, agree = torch.stack(shown).mean(0).tolist()
+                log(f"  m3bs {epoch + 1}/{cfg.epochs} band loss {bands:.3f} class loss {classes:.3f} "
+                    f"agreement with the teachers' vote {agree:.0%}")
         return self
 
     @torch.no_grad()

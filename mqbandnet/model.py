@@ -137,6 +137,8 @@ class ModelConfig:
     estimator: str = "weighted"  # the rule of M4, or an ablation
     dim: int = 64
     use_code: bool = True
+    scale_h: bool = False  # standardise h within each task, so that h and J stay comparable
+    explore: float = 0.0  # weight of an extra encoder loss on random subsets
 
     def __post_init__(self):
         if self.selector not in SELECTORS or self.estimator not in ESTIMATORS:
@@ -168,7 +170,12 @@ class MQBandNet(nn.Module):
         r = scene.w // 2
         at = torch.as_tensor(ep.support, device=scene.device)
         v = scene.maps[:, at[..., 0] + r, at[..., 1] + r].permute(1, 2, 0)  # (N, K, G)
-        return self.generator(v, scene)
+        h, J = self.generator(v, scene)
+        if self.cfg.scale_h:
+            # M4 ignores the overall scale of (h, J), so nothing stops h from growing until J no longer
+            # matters. A shift of h changes no comparison either, because every subset has k groups.
+            h = (h - h.mean()) / (h.std() + EPS)
+        return h, J
 
     def qubo(self, ep: Episode, scene: SceneTensors) -> Qubo:
         with torch.no_grad():
@@ -206,7 +213,8 @@ class MQBandNet(nn.Module):
             noisy = -h / h.detach().std().clamp_min(EPS) - torch.empty_like(h).exponential_().log()
             soft = cfg.k * torch.softmax(noisy, 0)
             hard = torch.zeros_like(h).scatter(0, noisy.topk(cfg.k).indices, 1.0)
-            return self.losses(ep, scene, (hard + soft - soft.detach())[None]).mean()
+            x = torch.cat([(hard + soft - soft.detach())[None], self._random_subsets(h, rng)])
+            return self._explored(self.losses(ep, scene, x), 1)
 
         q_np = Qubo(h.detach().double().cpu().numpy(), _symmetric(J), cfg.k)
         x = candidate_subsets(q_np, self.solver, cfg.M, cfg.M_random, rng)
@@ -223,7 +231,21 @@ class MQBandNet(nn.Module):
             picked = self.losses(ep, scene, x[torch.cat([m, m.new_zeros(1)])])  # baseline: best subset
             advantage = (picked[0] - picked[1]).detach()
             return picked[0] + advantage * q[m[0]].log()
-        return (q * self.losses(ep, scene, x)).sum()
+        losses = self.losses(ep, scene, torch.cat([x, self._random_subsets(h, rng)]))
+        return self._explored(torch.cat([q * losses[: len(x)], losses[len(x) :]]), len(x))
+
+    def _random_subsets(self, h, rng) -> torch.Tensor:
+        """Subsets that train the encoder only, so that it does not fit just the groups chosen so far."""
+        n = self.cfg.M_random if self.cfg.explore else 0
+        x = np.zeros((n, len(h)), dtype=np.float32)
+        for row in x:
+            row[rng.choice(len(h), self.cfg.k, replace=False)] = 1
+        return torch.as_tensor(x, device=h.device)
+
+    def _explored(self, losses, n: int) -> torch.Tensor:
+        """The task loss, in the first n entries, plus the mean loss of the random subsets."""
+        main = losses[:n].sum()
+        return main + self.cfg.explore * losses[n:].mean() if len(losses) > n else main
 
     # -- Test time -----------------------------------------------------------------------------
     @torch.no_grad()

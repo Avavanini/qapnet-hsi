@@ -79,13 +79,13 @@ Any setting in `mqbandnet/experiments.py` (`Config`) can be changed with `--set 
 
 ## Not included
 
-- S4L-FSC. It starts from ImageNet weights and miniImageNet pictures, which have not been added yet.
 - QAOA on IBM hardware. The noise model of the `qaoa` command covers gate and readout errors only. With Qiskit installed, the command also reports gate counts after transpilation to a heavy-hex chip.
 
 ## Published methods
 
 - SPN is ported to PyTorch from the authors' MIT-licensed notebooks: `audit --method spn`.
 - DCFSL has no licence, so its network is not in this repository. Clone https://github.com/Li-ZK/DCFSL-2021 and run `audit --method dcfsl --method-set folder=path/to/DCFSL-2021`.
+- S4L-FSC is ported from the authors' MIT-licensed code: `audit --method s4l --method-set weights=... --method-set pictures=...`. It needs torchvision's `vgg16_bn-6c64b313.pth`, a folder with the training parquet files of the `timm/mini-imagenet` dataset, and the packages `pyarrow` and `pillow`.
 - M3BS (`m3bs` in `methods`) is a reimplementation from the paper, not the authors' code. `mqbandnet/m3bs.py` lists every choice the paper leaves open.
 
-The differences from the released SPN and DCFSL code are listed in `mqbandnet/published.py`. An audit saves after every scene, and the same command continues a stopped one.
+The differences from the released code are listed in `mqbandnet/published.py` and `mqbandnet/s4l_fsc.py`, and licences in `THIRD_PARTY_NOTICES.md`. An audit saves after every scene, and the same command continues a stopped one.

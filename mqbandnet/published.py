@@ -317,7 +317,15 @@ class DCFSL:
         return predict
 
 
-PUBLISHED = {"spn": SPN, "dcfsl": DCFSL}
+def make_published(name: str, settings: dict):
+    if name == "s4l":
+        from .s4l_fsc import S4LFSC
+
+        return S4LFSC(**settings)
+    return {"spn": SPN, "dcfsl": DCFSL}[name](**settings)
+
+
+PUBLISHED = ("spn", "dcfsl", "s4l")
 
 
 # -- the audit -------------------------------------------------------------------------------------
