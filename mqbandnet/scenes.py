@@ -55,7 +55,10 @@ SCENES = {
     "pavia_university": dict(
         cube="PaviaU.mat", gt="PaviaU_gt.mat", sensor="ROSIS", wavelengths=_linear(0.43, 0.86, 103)
     ),
-    "ksc": dict(cube="KSC.mat", gt="KSC_gt.mat", sensor="AVIRIS", wavelengths=_linear(0.40, 2.50, 176)),
+    # The KSC file stores small negative values as unsigned, so -1 appears as 65535.
+    "ksc": dict(
+        cube="KSC.mat", gt="KSC_gt.mat", sensor="AVIRIS", wavelengths=_linear(0.40, 2.50, 176), signed=True
+    ),
     "chikusei": dict(
         cube="HyperspecVNIR_Chikusei_20140729.mat", gt="HyperspecVNIR_Chikusei_20140729_Ground_Truth.mat",
         sensor="Hyperspec-VNIR-C", wavelengths=_linear(0.363, 1.018, 128),
@@ -139,6 +142,8 @@ def load_scene(name: str, data_dir: str | Path = "data") -> Scene:
         raise ValueError(f"{name}: no 3-D cube or no 2-D label map in the files")
     cube, gt = max(cubes, key=np.size), max(labels, key=np.size)
     wavelengths = np.loadtxt(override) if override.exists() else spec["wavelengths"]
+    if spec.get("signed") and cube.dtype == np.uint16:
+        cube = cube.astype(np.int16)  # wraps 65535 back to -1
     return Scene(name, cube.astype(np.float32), gt.astype(np.int64), wavelengths, spec["sensor"])
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import asdict, dataclass, field
+from importlib.util import find_spec
 from pathlib import Path
 
 import numpy as np
@@ -13,11 +14,13 @@ from scipy.stats import spearmanr
 
 from .episodes import EpisodeSampler
 from .grouping import GroupedScene, group_scene, pca_scene
+from .m3bs import M3BS, M3BSConfig, best_groups
 from .model import ModelConfig, MQBandNet, SceneTensors
+from .published import PUBLISHED, audit_scene
 from .qubo import Qubo, gap_closed
 from .scenes import load_scene
 from .solvers import QAOA, make_solver, solve_exact
-from .solvers.noise import NoiseModel, circuit_cost, line_circuit, noisy_samples
+from .solvers.noise import NoiseModel, circuit_cost, line_circuit, noisy_samples, transpiled_cost
 from .stats import episode_metrics, holm, mean_ci, paired_p
 
 
@@ -50,6 +53,7 @@ class Config:
     M_random: int = 4
     seed: int = 0
     device: str = "auto"
+    m3bs: dict = field(default_factory=dict)  # M3BSConfig settings to change
 
     def __post_init__(self):
         unknown = set(self.methods) - set(METHODS)
@@ -69,6 +73,7 @@ METHODS = {
     "fixed": (dict(selector="fixed"), "groups"),
     "fixed_sa": (dict(selector="fixed"), "groups"),  # the same QUBO, other solvers
     "fixed_qaoa": (dict(selector="fixed"), "groups"),
+    "m3bs": (dict(selector="fixed"), "groups"),  # one subset per scene, rebuilt from the M3BS paper
     "random": (dict(selector="random"), "groups"),
     "all_groups": (dict(selector="all"), "groups"),
     "all_bands": (dict(selector="all"), "bands"),
@@ -86,6 +91,7 @@ class Workspace:
     def __init__(self, cfg: Config):
         self.cfg = cfg
         self._scenes, self._tensors, self._samplers, self._grouped, self._fixed = {}, {}, {}, {}, {}
+        self._m3bs = None
 
     def scene(self, name):
         if name not in self._scenes:
@@ -122,7 +128,10 @@ class Workspace:
     # -- the fixed relevance-redundancy QUBO -----------------------------------------------------
     def fixed_subset(self, target: str, method: str = "fixed", budget: int = 1000) -> np.ndarray:
         """The subset of the fixed QUBO, from the solver that ``method`` names (exact by default)."""
-        if (target, method) not in self._fixed:
+        if (target, method) not in self._fixed and method == "m3bs":
+            scores = self.m3bs().band_scores(self.scene(target))
+            self._fixed[target, method] = best_groups(scores, self.grouped(target).edges, self.cfg.k)
+        elif (target, method) not in self._fixed:
             qubo = self.fixed_qubo(target)
             if method == "fixed":
                 solution = solve_exact(qubo)
@@ -133,6 +142,14 @@ class Workspace:
                 solution = make_solver(name, budget, qaoa)(qubo, 1, np.random.default_rng(self.cfg.seed))
             self._fixed[target, method] = solution.x[0].astype(float)
         return self._fixed[target, method]
+
+    def m3bs(self) -> M3BS:
+        """M3BS meta-trained on the training scenes, once per workspace."""
+        if self._m3bs is None:
+            cfg = self.cfg
+            self._m3bs = M3BS(M3BSConfig(**cfg.m3bs), cfg.torch_device, cfg.seed)
+            self._m3bs.fit([self.scene(n) for n in cfg.train_scenes])
+        return self._m3bs
 
     def fixed_qubo(self, target: str) -> Qubo:
         """One subset per scene from a hand-made QUBO, as in the fixed-selection baselines.
@@ -166,6 +183,10 @@ def fisher_scores(g: GroupedScene) -> np.ndarray:
     return between / np.maximum(within, 1e-12)
 
 
+def uses_fixed_subset(method: str) -> bool:
+    return METHODS[method][0]["selector"] == "fixed"
+
+
 def model_config(cfg: Config, method: str) -> ModelConfig:
     settings = dict(k=cfg.k, omega=cfg.omega, M=cfg.M, M_random=cfg.M_random)
     return ModelConfig(**{**settings, **METHODS[method][0]})
@@ -180,7 +201,7 @@ def train(ws: Workspace, method: str, log=print) -> MQBandNet:
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimiser, max(cfg.train_episodes, 1))
     episodes, choices = np.random.default_rng(cfg.seed), np.random.default_rng(cfg.seed + 1)
     view = METHODS[method][1]
-    fixed = {n: ws.fixed_subset(n, method) for n in cfg.train_scenes} if method.startswith("fixed") else {}
+    fixed = {n: ws.fixed_subset(n, method) for n in cfg.train_scenes} if uses_fixed_subset(method) else {}
     running, start = [], time.time()
     model.train()
     for step in range(cfg.train_episodes):
@@ -204,7 +225,7 @@ def evaluate(ws: Workspace, model, method: str, scene: str, episodes, solver=Non
     """Per-episode (OA, AA, kappa) and the subsets used."""
     rng = np.random.default_rng(ws.cfg.seed)
     tensors = ws.tensors(scene, METHODS[method][1])
-    fixed = ws.fixed_subset(scene, method) if method.startswith("fixed") else None
+    fixed = ws.fixed_subset(scene, method) if uses_fixed_subset(method) else None
     metrics, subsets = [], []
     for ep in episodes:
         x = model.select(ep, tensors, rng, fixed, solver)
@@ -308,7 +329,8 @@ def qaoa_study(cfg: Config, model_path: str, shots: int = 1000, n_episodes: int 
     """E6 for the quantum solver: ring or line mixer, Dicke or bitstring start, with and without noise.
 
     Every variant gets the same task QUBOs, its own angles tuned on training-scene QUBOs, and the same
-    number of shots. Gate counts assume a line of qubits with simple routing (see solvers/noise.py).
+    number of shots. Gate counts assume a line of qubits with simple routing (see solvers/noise.py); with
+    Qiskit installed, the counts after transpilation to a heavy-hex chip are added.
     """
     if cfg.G > 20:
         raise ValueError("the noisy simulation needs G <= 20")
@@ -338,7 +360,8 @@ def qaoa_study(cfg: Config, model_path: str, shots: int = 1000, n_episodes: int 
                        r_clean=float(np.nanmean(clean)), r_noisy=float(np.nanmean(noisy)),
                        r_noisy_average_shot=float(np.nanmean(expected)), valid_fraction=float(np.mean(valid)),
                        gammas=qaoa.gammas.tolist(), betas=qaoa.betas.tolist(),
-                       **circuit_cost(line_circuit(tests[0], qaoa)))
+                       **circuit_cost(line_circuit(tests[0], qaoa)),
+                       **(transpiled_cost(tests[0], qaoa) if find_spec("qiskit") else {}))
             rows.append(row)
             log(f"  {start:<9} {row['mixer']}: r {row['r_clean']:.3f} clean, {row['r_noisy']:.3f} noisy, "
                 f"{row['valid_fraction']:.0%} valid, {row['cnots']} CNOTs, depth {row['cnot_depth']}")
@@ -350,7 +373,7 @@ def qaoa_study(cfg: Config, model_path: str, shots: int = 1000, n_episodes: int 
 def leakage_audit(cfg: Config, method: str = "all_groups", log=print) -> dict:
     """E1 with this project's own prototypical network: random against separated test episodes.
 
-    The published few-shot methods (SPN, DCFSL, S4L-FSC) are not included; they need their authors' code.
+    ``published_audit`` does the same for published few-shot methods.
     """
     ws, rows = Workspace(cfg), []
     model = train(ws, method, log)
@@ -367,6 +390,52 @@ def leakage_audit(cfg: Config, method: str = "all_groups", log=print) -> dict:
         log(f"  {scene}: random {oa['random'].mean():.2f}, separated {oa['blocks'].mean():.2f}")
     result = {"method": method, "audit": rows}
     _write(cfg, "leakage_audit.json", result)
+    return result
+
+
+def published_audit(cfg: Config, method: str, runs: int = 5, settings: dict | None = None, log=print) -> dict:
+    """E1 for a published few-shot method. Each run draws new labelled pixels and trains again.
+
+    The interval is over runs, not episodes: episodes of one run share their labelled pixels. Results are
+    written after every scene, and a repeated call continues a stopped one with the same settings.
+    """
+    ws, model = Workspace(cfg), PUBLISHED[method](**(settings or {}))
+    name_out = f"audit_{method}_{cfg.k_shot}shot.json"
+    path, done = Path(cfg.out_dir) / name_out, {}
+    same = json.loads(json.dumps({"config": asdict(cfg), "settings": asdict(model)}))
+    if path.exists():
+        old = json.loads(path.read_text(encoding="utf-8"))
+        if {k: old[k] for k in same} == same:
+            done = old["raw"]
+    sources = [ws.scene(n) for n in cfg.train_scenes]
+    result = {}
+    for run in range(runs):
+        seed, state = cfg.seed + run, None
+        for scene in cfg.test_scenes:
+            if f"{scene}|{seed}" not in done:
+                if state is None:
+                    state = model.pretrain(sources, cfg.n_way, cfg.k_shot, cfg.torch_device,
+                                           np.random.default_rng(seed), log)
+                try:
+                    out = audit_scene(model, sources, state, ws.scene(scene), n_way=cfg.n_way, k_shot=cfg.k_shot,
+                                      n_query=cfg.n_query, block=cfg.block, min_count=cfg.min_count, seed=seed,
+                                      n_episodes=cfg.test_episodes, device=cfg.torch_device, log=log)
+                except ValueError as error:  # too few separated classes for this method's patch width
+                    out = {"skipped": str(error)}
+                    log(f"    {scene}: {error}")
+                done[f"{scene}|{seed}"] = out
+            rows = []
+            for s in cfg.test_scenes:
+                outs = [v for k, v in done.items() if k.split("|")[0] == s]
+                ok = [o for o in outs if "random" in o]
+                row = dict(scene=s, runs=len(ok), skipped=[o["skipped"] for o in outs if "skipped" in o])
+                if ok:
+                    a, b = (np.array([np.mean(o[p]) for o in ok]) for p in ("random", "blocks"))
+                    row |= dict(OA_random=mean_ci(a), OA_blocks=mean_ci(b), inflation=mean_ci(a - b),
+                                classes=[o["classes"] for o in ok])
+                rows.append(row)
+            result = {"method": method, "settings": asdict(model), "audit": rows, "raw": done}
+            _write(cfg, name_out, result)
     return result
 
 

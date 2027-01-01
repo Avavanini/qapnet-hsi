@@ -8,7 +8,9 @@ from mqbandnet.experiments import METHODS, Config, Workspace, load_model
 
 SMALL = ["--set", "train_scenes=['synthetic:aviris:0']", "--set", "test_scenes=['synthetic:rosis:5']",
          "--set", "G=8", "--set", "k=3", "--set", "min_count=20", "--set", "train_episodes=2",
-         "--set", "test_episodes=4", "--set", "device=cpu"]
+         "--set", "test_episodes=4", "--set", "device=cpu", "--set",
+         "m3bs={w: 9, epochs: 1, batch: 8, pool: 40, teacher_steps: 1, particles: 2, swarm_iterations: 1, "
+         "fitness_steps: 1}"]
 
 
 def test_every_command_runs_end_to_end(tmp_path):

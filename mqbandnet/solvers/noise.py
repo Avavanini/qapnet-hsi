@@ -2,7 +2,7 @@
 
 The circuit is laid out on a line, as on a path through IBM's heavy-hex chips. Two-qubit interactions
 between distant qubits are brought together with SWAPs and returned. This is a simple, fixed routing:
-a transpiler can do better, so treat the counts as an upper estimate.
+a transpiler can do better, so treat the counts as an upper estimate. ``transpiled_cost`` asks Qiskit.
 
 Noise model: after an operation worth n CNOTs, a uniformly random two-qubit Pauli error hits its qubits
 with probability 1 - (1 - p)^n, and each measured bit flips with the readout error. Idle errors,
@@ -115,6 +115,47 @@ def circuit_cost(gates: list[Gate]) -> dict:
             end = max(ready.get(q, 0) for q in span) + g.cnots
             ready.update(dict.fromkeys(span, end))
     return {"cnots": sum(g.cnots for g in gates), "cnot_depth": max(ready.values(), default=0)}
+
+
+def qiskit_circuit(qubo: Qubo, qaoa: QAOA):
+    """The same circuit without routing, for a transpiler. Qubit q of Qiskit is group q."""
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.library import UnitaryGate, XXPlusYYGate
+
+    q, G = qubo.scaled(), qubo.G
+    circuit = QuantumCircuit(G)
+    if qaoa.start == "dicke":
+        for g in dicke_circuit(G, qubo.k):
+            circuit.append(UnitaryGate(g.matrix), g.qubits[::-1])  # Qiskit puts the low bit first
+    else:
+        circuit.x(np.flatnonzero(spread_bitstring(G, qubo.k)).tolist())
+    for gamma, beta in zip(qaoa.gammas, qaoa.betas):
+        for g in range(G):
+            circuit.p(-gamma * q.h[g], g)
+        for i, j in zip(*np.nonzero(np.triu(q.J, 1))):
+            circuit.cp(-gamma * q.J[i, j], int(i), int(j))
+        for i, j in mixer_bonds(G, qaoa.ring):
+            circuit.append(XXPlusYYGate(2 * beta), [i, j])
+    return circuit
+
+
+def transpiled_cost(qubo: Qubo, qaoa: QAOA, seeds: int = 5) -> dict:
+    """Two-qubit gates and depth after Qiskit maps the circuit to IBM's heavy-hex layout (M8 metrics).
+
+    The gate set is that of IBM's Heron chips (CZ). The best of several routing seeds is kept, as one
+    would on real hardware. Needs Qiskit, which is optional.
+    """
+    from qiskit import transpile
+    from qiskit.transpiler import CouplingMap
+
+    circuit, chip = qiskit_circuit(qubo, qaoa), CouplingMap.from_heavy_hex(7)  # 115 qubits
+    best = None
+    for seed in range(seeds):
+        out = transpile(circuit, coupling_map=chip, basis_gates=["cz", "rz", "sx", "x"], optimization_level=3,
+                        seed_transpiler=seed)
+        cost = (out.num_nonlocal_gates(), out.depth(lambda op: op.operation.num_qubits == 2), out.depth())
+        best = cost if best is None else min(best, cost)
+    return dict(zip(("transpiled_cz", "transpiled_cz_depth", "transpiled_depth"), best))
 
 
 def apply_gate(psi: torch.Tensor, gate: torch.Tensor, qubits, G: int) -> torch.Tensor:

@@ -146,3 +146,10 @@ def test_loading_envi_files(tmp_path, units, scale):
     np.testing.assert_array_equal(s.gt, gt)
     np.testing.assert_allclose(s.wavelengths, wl, atol=1e-5)
     assert group_scene(s, 4).G == 4
+
+
+def test_ksc_negative_values_are_restored(tmp_path):
+    true = np.random.default_rng(0).integers(-27, 1200, (8, 6, 176))
+    sio.savemat(tmp_path / "KSC.mat", {"KSC": true.astype(np.uint16)})
+    sio.savemat(tmp_path / "KSC_gt.mat", {"KSC_gt": np.arange(48).reshape(8, 6) % 14})
+    np.testing.assert_array_equal(load_scene("ksc", tmp_path).cube, true)

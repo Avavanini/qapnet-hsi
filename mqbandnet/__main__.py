@@ -8,8 +8,19 @@ from dataclasses import fields
 
 import yaml
 
-from .experiments import Config, compare, interpret, leakage_audit, qaoa_study, solver_map, transfer
+from .experiments import Config, compare, interpret, leakage_audit, published_audit, qaoa_study, solver_map, transfer
+from .published import PUBLISHED
 from .solvers.noise import NoiseModel
+
+
+def read_pairs(items: list[str]) -> dict:
+    out = {}
+    for item in items:
+        key, sep, value = item.partition("=")
+        if not sep:
+            raise SystemExit(f"settings need key=value, got {item!r}")
+        out[key] = yaml.safe_load(value)
+    return out
 
 
 def read_config(path: str | None, overrides: list[str]) -> Config:
@@ -17,11 +28,7 @@ def read_config(path: str | None, overrides: list[str]) -> Config:
     if path:
         with open(path, encoding="utf-8") as f:
             data = yaml.safe_load(f) or {}
-    for item in overrides:
-        key, sep, value = item.partition("=")
-        if not sep:
-            raise SystemExit(f"--set needs key=value, got {item!r}")
-        data[key] = yaml.safe_load(value)
+    data |= read_pairs(overrides)
     unknown = set(data) - {f.name for f in fields(Config)}
     if unknown:
         raise SystemExit(f"unknown settings: {sorted(unknown)}")
@@ -44,6 +51,11 @@ def main(argv=None):
         p.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="override one setting")
         if name in ("solvers", "interpret", "qaoa"):
             p.add_argument("--model", required=True, help="a .pt file written by compare")
+        if name == "audit":
+            p.add_argument("--method", choices=["own", *PUBLISHED], default="own", help="network to audit")
+            p.add_argument("--runs", type=int, default=5, help="repeats of a published method")
+            p.add_argument("--method-set", action="append", default=[], metavar="KEY=VALUE",
+                           help="setting of a published method, e.g. folder=path/to/DCFSL-2021")
         if name == "solvers":
             p.add_argument("--episodes", type=int, default=100)
             p.add_argument("--depth", type=int, default=1, help="QAOA layers")
@@ -61,7 +73,10 @@ def main(argv=None):
         for t in compare(cfg)["qubo_minus_other"]:
             print(f"  {t['scene']}: qubo - {t['versus']}: {t['delta_OA']:+.2f} OA, Holm p = {t['p_holm']:.3g}")
     elif args.command == "audit":
-        leakage_audit(cfg)
+        if args.method == "own":
+            leakage_audit(cfg)
+        else:
+            published_audit(cfg, args.method, args.runs, read_pairs(args.method_set))
     elif args.command == "transfer":
         transfer(cfg)
     elif args.command == "qaoa":

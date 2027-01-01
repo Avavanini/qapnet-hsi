@@ -24,6 +24,15 @@ def wavelength_code(wavelengths: torch.Tensor, dim: int) -> torch.Tensor:
     return torch.cat([angle.sin(), angle.cos()], -1)
 
 
+def cut_patches(padded: torch.Tensor, centres: np.ndarray, w: int) -> torch.Tensor:
+    """(n, 2) pixel positions to (n, C, w, w) patches of a (C, H, W) map padded by w // 2 on each side."""
+    yx = torch.as_tensor(centres, device=padded.device).reshape(-1, 2)
+    step = torch.arange(w, device=padded.device)
+    rows = (yx[:, 0, None] + step)[:, :, None]
+    cols = (yx[:, 1, None] + step)[:, None, :]
+    return padded[:, rows, cols].transpose(0, 1)
+
+
 class SceneTensors:
     """A grouped scene on the training device, padded so every pixel has a full patch."""
 
@@ -39,11 +48,7 @@ class SceneTensors:
 
     def patches(self, centres: np.ndarray) -> torch.Tensor:
         """(n, 2) pixel positions to (n, G, w, w) patches."""
-        yx = torch.as_tensor(centres, device=self.device).reshape(-1, 2)
-        step = torch.arange(self.w, device=self.device)
-        rows = (yx[:, 0, None] + step)[:, :, None]
-        cols = (yx[:, 1, None] + step)[:, None, :]
-        return self.maps[:, rows, cols].transpose(0, 1)
+        return cut_patches(self.maps, centres, self.w)
 
 
 def support_features(v: torch.Tensor, snr: torch.Tensor) -> torch.Tensor:

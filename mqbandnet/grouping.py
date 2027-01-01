@@ -116,3 +116,21 @@ def pca_scene(scene: Scene, k: int, max_pixels: int = 200_000) -> GroupedScene:
         maps += (load[b][:, None, None] * ((scene.cube[..., b] - mean[b]) / std[b])).astype(np.float32)
     rho, snr = _statistics(maps)
     return GroupedScene(scene.name, maps, scene.gt, np.zeros(k), rho, snr, np.arange(k + 1), False)
+
+
+def band_patches(scene: Scene, centres: np.ndarray, w: int, standardise: bool = True) -> np.ndarray:
+    """(n, 2) pixel positions to (n, B, w, w) patches of every band, read one band at a time.
+
+    Reading by band keeps memory small for scenes that do not fit in memory. Edges are mirrored.
+    """
+    r, centres = w // 2, np.asarray(centres).reshape(-1, 2)
+    step = np.arange(w)
+    rows, cols = (centres[:, 0, None] + step)[:, :, None], (centres[:, 1, None] + step)[:, None, :]
+    out = np.empty((len(centres), scene.cube.shape[2], w, w), dtype=np.float32)
+    for b in range(out.shape[1]):
+        band = np.asarray(scene.cube[..., b], dtype=np.float32)
+        if standardise:
+            sd = band.std(dtype=np.float64)
+            band = (band - band.mean(dtype=np.float64)) / (sd if sd >= 1e-8 else 1.0)
+        out[:, b] = np.pad(band, r, mode="reflect")[rows, cols]
+    return out

@@ -79,5 +79,13 @@ Any setting in `mqbandnet/experiments.py` (`Config`) can be changed with `--set 
 
 ## Not included
 
-- SPN, DCFSL, S4L-FSC and M3BS. These need the authors' code. The audit uses this project's own prototypical network instead.
-- QAOA on IBM hardware, and gate counts from a real transpiler. The `qaoa` command reports counts for a simple fixed routing on a line of qubits, and its noise model covers gate and readout errors only.
+- S4L-FSC. It starts from ImageNet weights and miniImageNet pictures, which have not been added yet.
+- QAOA on IBM hardware. The noise model of the `qaoa` command covers gate and readout errors only. With Qiskit installed, the command also reports gate counts after transpilation to a heavy-hex chip.
+
+## Published methods
+
+- SPN is ported to PyTorch from the authors' MIT-licensed notebooks: `audit --method spn`.
+- DCFSL has no licence, so its network is not in this repository. Clone https://github.com/Li-ZK/DCFSL-2021 and run `audit --method dcfsl --method-set folder=path/to/DCFSL-2021`.
+- M3BS (`m3bs` in `methods`) is a reimplementation from the paper, not the authors' code. `mqbandnet/m3bs.py` lists every choice the paper leaves open.
+
+The differences from the released SPN and DCFSL code are listed in `mqbandnet/published.py`. An audit saves after every scene, and the same command continues a stopped one.
