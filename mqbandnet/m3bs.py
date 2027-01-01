@@ -227,7 +227,7 @@ class M3BS:
         self.scorer = BandScorer(cfg.w**2).to(device)
         self.teacher_bands: dict[str, dict[str, list[int]]] = {}
 
-    def _task(self, scene: Scene):
+    def _task(self, scene: Scene, log=print):
         """A tenth of each class, at most ``pool`` pixels in all, as patches, labels and teacher votes."""
         cfg, chosen = self.cfg, []
         for c in np.unique(scene.gt[scene.gt > 0]):
@@ -242,6 +242,7 @@ class M3BS:
         small = x[..., middle - 4 : middle + 5, middle - 4 : middle + 5].to(self.device)
         picks = {name: teach(small, y, m, cfg, self.rng) for name, teach in TEACHERS.items()}
         self.teacher_bands[scene.name] = {name: sorted(map(int, p)) for name, p in picks.items()}
+        log(f"  m3bs teachers done for {scene.name}")
         label = torch.as_tensor(vote(list(picks.values()), B, m, self.rng), device=self.device)
         order, cut = self.rng.permutation(len(x)), max(int(0.3 * len(x)), 2)
         return dict(x=x, y=y, label=label, m=m, support=order[:cut], query=order[cut:],
@@ -252,7 +253,7 @@ class M3BS:
         return task["x"][i].to(self.device), task["y"][torch.as_tensor(i, device=self.device)]
 
     def fit(self, scenes: list[Scene], log=print) -> "M3BS":
-        cfg, tasks = self.cfg, [self._task(s) for s in scenes]
+        cfg, tasks = self.cfg, [self._task(s, log) for s in scenes]
         log_lambda = torch.zeros(2, device=self.device, requires_grad=True)
         params = dict(self.scorer.named_parameters())
         opt = torch.optim.Adam(
