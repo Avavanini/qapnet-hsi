@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -13,7 +14,7 @@ from scipy.ndimage import gaussian_filter
 @dataclass
 class Scene:
     name: str
-    cube: np.ndarray  # (H, W, B) float32, raw values
+    cube: np.ndarray  # (H, W, B) raw values
     gt: np.ndarray  # (H, W) int, 0 = unlabelled
     wavelengths: np.ndarray  # (B,) micrometres, increasing
     sensor: str = "unknown"
@@ -92,6 +93,25 @@ def _arrays(path: Path) -> list[np.ndarray]:
         return found
 
 
+_ENVI_TYPES = {1: "u1", 2: "i2", 3: "i4", 4: "f4", 5: "f8", 12: "u2", 13: "u4"}
+
+
+def read_envi(path: Path) -> tuple[np.ndarray, np.ndarray | None]:
+    """An ENVI .bsq file as a lazily read (H, W, B) array, and its wavelengths in micrometres if listed."""
+    text = path.with_suffix(".hdr").read_text(encoding="latin-1")
+    fields = {k.strip().lower(): v.strip() for k, v in re.findall(r"^([^=\n{}]+)=\s*({[^}]*}|[^\n]*)", text, re.M)}
+    if fields.get("interleave", "bsq").lower() != "bsq":
+        raise ValueError(f"{path}: only band-sequential ENVI files are supported")
+    shape = tuple(int(fields[k]) for k in ("bands", "lines", "samples"))
+    order = ">" if fields.get("byte order", "0") == "1" else "<"
+    dtype = np.dtype(order + _ENVI_TYPES[int(fields["data type"])])
+    cube = np.memmap(path, dtype, "r", int(fields.get("header offset", 0)), shape).transpose(1, 2, 0)
+    if "wavelength" not in fields:
+        return cube, None
+    wavelengths = np.array([float(v) for v in fields["wavelength"].strip("{}").split(",") if v.strip()])
+    return cube, wavelengths / 1000 if wavelengths.max() > 100 else wavelengths  # nanometres
+
+
 def load_scene(name: str, data_dir: str | Path = "data") -> Scene:
     """Load a public scene, or build a synthetic one for names starting with ``synthetic``."""
     if name.startswith("synthetic"):
@@ -101,6 +121,15 @@ def load_scene(name: str, data_dir: str | Path = "data") -> Scene:
     if name not in SCENES:
         raise KeyError(f"unknown scene {name!r}; choose from {sorted(SCENES)}")
     spec, root = SCENES[name], Path(data_dir)
+    override = root / f"{name}_wavelengths.txt"
+    envi = [(root / spec[key]).with_suffix(".bsq") for key in ("cube", "gt")]
+    if all(p.exists() for p in envi):
+        (cube, wavelengths), (labels, _) = map(read_envi, envi)
+        if override.exists():
+            wavelengths = np.loadtxt(override)
+        elif wavelengths is None:
+            wavelengths = spec["wavelengths"]
+        return Scene(name, cube, np.array(labels[..., 0], dtype=np.int64), wavelengths, spec["sensor"])
     for key in ("cube", "gt"):
         if not (root / spec[key]).exists():
             raise FileNotFoundError(f"{root / spec[key]} is missing; see the Data section of README.md")
@@ -109,7 +138,6 @@ def load_scene(name: str, data_dir: str | Path = "data") -> Scene:
     if not cubes or not labels:
         raise ValueError(f"{name}: no 3-D cube or no 2-D label map in the files")
     cube, gt = max(cubes, key=np.size), max(labels, key=np.size)
-    override = root / f"{name}_wavelengths.txt"
     wavelengths = np.loadtxt(override) if override.exists() else spec["wavelengths"]
     return Scene(name, cube.astype(np.float32), gt.astype(np.int64), wavelengths, spec["sensor"])
 

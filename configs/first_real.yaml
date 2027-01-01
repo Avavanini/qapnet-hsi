@@ -1,0 +1,10 @@
+# First run on real scenes, and the AVIRIS-to-ROSIS direction of E5 without KSC.
+train_scenes: [indian_pines, salinas]
+test_scenes: [pavia_university]
+out_dir: runs/first_real
+methods: [qubo, qubo_no_pair, gumbel, fixed, all_groups, pca, random]
+G: 16
+k: 4
+k_shot: 5
+train_episodes: 2000
+test_episodes: 1000

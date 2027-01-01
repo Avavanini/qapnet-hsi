@@ -243,9 +243,12 @@ class QAOA:
         return {"layers": self.depth, "zz_gates": self.depth * zz, "xy_gates": self.depth * xy}
 
     @classmethod
-    def tuned(cls, qubos: list[Qubo], depth: int = 1, restarts: int = 4, seed: int = 0, **kwargs) -> "QAOA":
-        """Tune the angles to minimise the mean normalised energy over training QUBOs, then freeze them.
+    def tuned(cls, qubos: list[Qubo], depth: int = 1, restarts: int = 4, seed: int = 0,
+              tail: float = 0.1, **kwargs) -> "QAOA":
+        """Tune the angles on training QUBOs, then freeze them.
 
+        The objective is the mean energy of the best ``tail`` fraction of shots (CVaR), because only the
+        best shot is used. With the plain mean (``tail=1``) the bitstring start can learn to stay put.
         Energies are divided per QUBO by their spread over all subsets, so no episode dominates.
         """
         rng = np.random.default_rng(seed)
@@ -254,16 +257,20 @@ class QAOA:
         for q in qubos:
             sim = self._sim(q.G, q.k)
             e = mask_energies(q.scaled(), sim.masks)
-            prepared.append((sim, e, (e - e.mean()) / max(e.std(), 1e-12)))
+            order = np.argsort(e)
+            prepared.append((sim, e, order, ((e - e.mean()) / max(e.std(), 1e-12))[order]))
         count = 0
 
         def objective(theta):
             nonlocal count
             count += len(prepared)
             g, b = theta[:depth], theta[depth:]
-            return np.mean(
-                [np.abs(s.run(e, g, b, self.ring, self.start)) ** 2 @ z for s, e, z in prepared]
-            )
+            total = 0.0
+            for sim, e, order, z in prepared:
+                p = np.abs(sim.run(e, g, b, self.ring, self.start))[order] ** 2
+                below = np.minimum(np.cumsum(p), tail)  # fill the tail from the lowest energy up
+                total += np.diff(below, prepend=0) @ z / tail
+            return total / len(prepared)
 
         best = None
         for _ in range(restarts):

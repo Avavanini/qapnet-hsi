@@ -17,6 +17,7 @@ from .model import ModelConfig, MQBandNet, SceneTensors
 from .qubo import Qubo, gap_closed
 from .scenes import load_scene
 from .solvers import QAOA, make_solver, solve_exact
+from .solvers.noise import NoiseModel, circuit_cost, line_circuit, noisy_samples
 from .stats import episode_metrics, holm, mean_ci, paired_p
 
 
@@ -26,6 +27,7 @@ class Config:
     test_scenes: list[str] = field(
         default_factory=lambda: ["indian_pines", "pavia_university", "salinas", "ksc"]
     )
+    in_sensor_scenes: list[str] = field(default_factory=list)  # for the transfer command (E5)
     data_dir: str = "data"
     out_dir: str = "runs/main"
     # Methods compared in E2 and E3; see METHODS.
@@ -65,6 +67,8 @@ METHODS = {
     "qubo_no_pair": (dict(selector="qubo", omega=0), "groups"),
     "gumbel": (dict(selector="gumbel"), "groups"),
     "fixed": (dict(selector="fixed"), "groups"),
+    "fixed_sa": (dict(selector="fixed"), "groups"),  # the same QUBO, other solvers
+    "fixed_qaoa": (dict(selector="fixed"), "groups"),
     "random": (dict(selector="random"), "groups"),
     "all_groups": (dict(selector="all"), "groups"),
     "all_bands": (dict(selector="all"), "bands"),
@@ -81,7 +85,7 @@ class Workspace:
 
     def __init__(self, cfg: Config):
         self.cfg = cfg
-        self._scenes, self._tensors, self._samplers, self._grouped = {}, {}, {}, {}
+        self._scenes, self._tensors, self._samplers, self._grouped, self._fixed = {}, {}, {}, {}, {}
 
     def scene(self, name):
         if name not in self._scenes:
@@ -116,7 +120,21 @@ class Workspace:
         return self.sampler(name, **kw).episodes(self.cfg.test_episodes, seed=self.cfg.seed + 1_000_003)
 
     # -- the fixed relevance-redundancy QUBO -----------------------------------------------------
-    def fixed_subset(self, target: str) -> np.ndarray:
+    def fixed_subset(self, target: str, method: str = "fixed", budget: int = 1000) -> np.ndarray:
+        """The subset of the fixed QUBO, from the solver that ``method`` names (exact by default)."""
+        if (target, method) not in self._fixed:
+            qubo = self.fixed_qubo(target)
+            if method == "fixed":
+                solution = solve_exact(qubo)
+            else:
+                name, qaoa = method.removeprefix("fixed_"), None
+                if name == "qaoa":  # angles come from the training scenes only
+                    qaoa = QAOA.tuned([self.fixed_qubo(n) for n in self.cfg.train_scenes], seed=self.cfg.seed)
+                solution = make_solver(name, budget, qaoa)(qubo, 1, np.random.default_rng(self.cfg.seed))
+            self._fixed[target, method] = solution.x[0].astype(float)
+        return self._fixed[target, method]
+
+    def fixed_qubo(self, target: str) -> Qubo:
         """One subset per scene from a hand-made QUBO, as in the fixed-selection baselines.
 
         Relevance is the Fisher score of each group. Labels of the target scene must not be used, so the
@@ -134,7 +152,7 @@ class Workspace:
         relevance = np.divide(total, weight, out=np.zeros_like(total), where=weight > 0)
         distance = np.abs(np.subtract.outer(np.arange(len(grid)), np.arange(len(grid))))
         J = np.abs(self.grouped(target).rho) * ((distance > 0) & (distance <= self.cfg.omega))
-        return solve_exact(Qubo(-relevance, (J + J.T) / 2, self.cfg.k)).x[0].astype(float)
+        return Qubo(-relevance, (J + J.T) / 2, self.cfg.k)
 
 
 def fisher_scores(g: GroupedScene) -> np.ndarray:
@@ -162,7 +180,7 @@ def train(ws: Workspace, method: str, log=print) -> MQBandNet:
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimiser, max(cfg.train_episodes, 1))
     episodes, choices = np.random.default_rng(cfg.seed), np.random.default_rng(cfg.seed + 1)
     view = METHODS[method][1]
-    fixed = {n: ws.fixed_subset(n) for n in cfg.train_scenes} if method == "fixed" else {}
+    fixed = {n: ws.fixed_subset(n, method) for n in cfg.train_scenes} if method.startswith("fixed") else {}
     running, start = [], time.time()
     model.train()
     for step in range(cfg.train_episodes):
@@ -186,7 +204,7 @@ def evaluate(ws: Workspace, model, method: str, scene: str, episodes, solver=Non
     """Per-episode (OA, AA, kappa) and the subsets used."""
     rng = np.random.default_rng(ws.cfg.seed)
     tensors = ws.tensors(scene, METHODS[method][1])
-    fixed = ws.fixed_subset(scene) if method == "fixed" else None
+    fixed = ws.fixed_subset(scene, method) if method.startswith("fixed") else None
     metrics, subsets = [], []
     for ep in episodes:
         x = model.select(ep, tensors, rng, fixed, solver)
@@ -244,6 +262,88 @@ def compare(cfg: Config, log=print) -> dict:
     result = {"accuracy": rows, "qubo_minus_other": tests}
     _write(cfg, "compare.json", result)
     np.savez_compressed(Path(cfg.out_dir) / "compare_episodes.npz", **raw)
+    return result
+
+
+def transfer(cfg: Config, log=print) -> dict:
+    """E5: accuracy lost when a method is trained on another sensor instead of the target's own.
+
+    Each method is trained twice, on ``train_scenes`` and on ``in_sensor_scenes``, and both models are
+    scored on the same episodes of each test scene. A positive drop means the other sensor is worse.
+    """
+    if not cfg.in_sensor_scenes:
+        raise ValueError("set in_sensor_scenes to scenes from the same sensor as the test scenes")
+    if set(cfg.test_scenes) & {*cfg.train_scenes, *cfg.in_sensor_scenes}:
+        raise ValueError("a test scene must not be used for training")
+    cross, own = Workspace(cfg), Workspace(Config(**{**asdict(cfg), "train_scenes": cfg.in_sensor_scenes}))
+    own._scenes = cross._scenes  # share the loaded cubes
+    rows, drops = [], {}
+    for method in cfg.methods:
+        models = [(ws, train(ws, method, log)) for ws in (cross, own)]
+        for scene in cfg.test_scenes:
+            episodes = cross.test_episodes(scene)
+            a, b = (evaluate(ws, m, method, scene, episodes)[0][:, 0] for ws, m in models)
+            drops[scene, method] = b - a
+            rows.append(dict(scene=scene, method=method, OA_cross=mean_ci(a), OA_in_sensor=mean_ci(b),
+                             drop=mean_ci(b - a), p=paired_p(a, b)))
+            log(f"  {scene} {method:<14} cross {a.mean():.2f}  in-sensor {b.mean():.2f}  drop {(b - a).mean():+.2f}")
+    for row, p in zip(rows, holm([r["p"] for r in rows])):
+        row["p_holm"] = p
+    # H4 asks about the gain of adaptive over fixed selection, in each setting
+    gains = [
+        dict(scene=s, gain_cross=r["OA_cross"][0] - f["OA_cross"][0],
+             gain_in_sensor=r["OA_in_sensor"][0] - f["OA_in_sensor"][0],
+             p_difference=paired_p(drops[s, "fixed"], drops[s, "qubo"]))
+        for s in cfg.test_scenes
+        for r in rows if (r["scene"], r["method"]) == (s, "qubo")
+        for f in rows if (f["scene"], f["method"]) == (s, "fixed")
+    ]
+    result = {"transfer": rows, "adaptive_over_fixed": gains}
+    _write(cfg, "transfer.json", result)
+    return result
+
+
+def qaoa_study(cfg: Config, model_path: str, shots: int = 1000, n_episodes: int = 10, n_tune: int = 8,
+               noise: NoiseModel = NoiseModel(), trajectories: int = 64, log=print) -> dict:
+    """E6 for the quantum solver: ring or line mixer, Dicke or bitstring start, with and without noise.
+
+    Every variant gets the same task QUBOs, its own angles tuned on training-scene QUBOs, and the same
+    number of shots. Gate counts assume a line of qubits with simple routing (see solvers/noise.py).
+    """
+    if cfg.G > 20:
+        raise ValueError("the noisy simulation needs G <= 20")
+    ws, model = Workspace(cfg), load_model(Path(model_path), cfg.torch_device)
+    model.cfg.k = cfg.k
+    source = cfg.train_scenes[0]
+    tune = [model.qubo(ep, ws.tensors(source)) for ep in ws.sampler(source).episodes(n_tune, cfg.seed)]
+    tests = [model.qubo(ep, ws.tensors(s)) for s in cfg.test_scenes for ep in ws.test_episodes(s)[:n_episodes]]
+    exact = [solve_exact(q).energy[0] for q in tests]
+    rows = []
+    for start in ("dicke", "bitstring"):
+        for ring in (False, True):
+            depth = 1 if start == "dicke" else 2
+            qaoa = QAOA.tuned(tune, depth=depth, ring=ring, start=start, seed=cfg.seed)
+            clean, noisy, expected, valid = [], [], [], []
+            for i, (q, best) in enumerate(zip(tests, exact)):
+                def quality(e):
+                    return gap_closed(q, e, best, np.random.default_rng(i))
+
+                clean.append(quality(qaoa.solve(q, shots, rng=i, backend="statevector").energy[0]))
+                x, info = noisy_samples(q, qaoa, noise, shots, i, trajectories)
+                x = x[x.sum(1) == q.k]  # invalid shots are paid for and thrown away
+                valid.append(info["valid_fraction"])
+                noisy.append(quality(q.energy(x).min()) if len(x) else 0.0)
+                expected.append(quality(q.energy(x).mean()) if len(x) else 0.0)
+            row = dict(start=start, mixer="ring" if ring else "line", layers=depth,
+                       r_clean=float(np.nanmean(clean)), r_noisy=float(np.nanmean(noisy)),
+                       r_noisy_average_shot=float(np.nanmean(expected)), valid_fraction=float(np.mean(valid)),
+                       gammas=qaoa.gammas.tolist(), betas=qaoa.betas.tolist(),
+                       **circuit_cost(line_circuit(tests[0], qaoa)))
+            rows.append(row)
+            log(f"  {start:<9} {row['mixer']}: r {row['r_clean']:.3f} clean, {row['r_noisy']:.3f} noisy, "
+                f"{row['valid_fraction']:.0%} valid, {row['cnots']} CNOTs, depth {row['cnot_depth']}")
+    result = {"shots": shots, "qubos": len(tests), "noise": asdict(noise), "variants": rows}
+    _write(cfg, "qaoa_study.json", result)
     return result
 
 

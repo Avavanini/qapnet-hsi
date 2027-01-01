@@ -27,6 +27,20 @@ def test_every_command_runs_end_to_end(tmp_path):
     assert all(row["r"] <= 1 + 1e-9 for row in table)
     assert all(row["r"] == pytest.approx(1) for row in table if row["solver"] == "exact")
     assert load_model(model, "cpu").cfg.k == 3
+    main(["qaoa", *common, "--model", model, "--episodes", "2", "--shots", "50", "--trajectories", "5"])
+    variants = json.loads((tmp_path / "qaoa_study.json").read_text(encoding="utf-8"))["variants"]
+    assert len(variants) == 4 and all(0 < v["valid_fraction"] <= 1 and v["cnots"] > 0 for v in variants)
+
+
+def test_transfer_scores_both_models_and_refuses_leaks(tmp_path):
+    common = [*SMALL, "--set", f"out_dir={tmp_path.as_posix()}", "--set", "methods=[qubo, fixed]"]
+    main(["transfer", *common, "--set", "in_sensor_scenes=['synthetic:rosis:1']"])
+    result = json.loads((tmp_path / "transfer.json").read_text(encoding="utf-8"))
+    assert len(result["transfer"]) == 2 and len(result["adaptive_over_fixed"]) == 1
+    for row in result["transfer"]:
+        assert row["drop"][0] == pytest.approx(row["OA_in_sensor"][0] - row["OA_cross"][0])
+    with pytest.raises(ValueError, match="must not be used"):
+        main(["transfer", *common, "--set", "in_sensor_scenes=['synthetic:rosis:5']"])
 
 
 def test_fixed_subset_uses_no_target_labels():

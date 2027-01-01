@@ -37,25 +37,34 @@ def split_blocks(gt: np.ndarray, w: int, block: int, min_count: int, seed: int =
     balanced smallest class. Returns the role map with -1 where pixels were removed.
     """
     H, W = gt.shape
+    if block < w:
+        raise ValueError(f"blocks of {block} pixels are smaller than the patch width {w}")
     nr, nc = -(-H // block), -(-W // block)
     if nr * nc < 2:
         raise ValueError("block size leaves fewer than two blocks")
     rng = np.random.default_rng(seed)
-    n_labels = int(gt.max()) + 1
-    best_key, best_roles = None, None
+    # Only labelled pixels matter for the score. A w-wide window touches at most two blocks each way, so
+    # it has one role exactly when the blocks under its four corners do.
+    y, x = np.nonzero(gt > 0)
+    labels, n_labels, r = gt[y, x], int(gt.max()) + 1, w // 2
+    rows = [np.clip(y + d, 0, H - 1) // block for d in (-r, r)]
+    cols = [np.clip(x + d, 0, W - 1) // block for d in (-r, r)]
+    corners = np.stack([a * nc + b for a in rows for b in cols])
+    best_key, best_grid = None, None
     for _ in range(tries):
         grid = np.zeros(nr * nc, dtype=np.int8)
         grid[rng.permutation(nr * nc)[: nr * nc // 2]] = QUERY
-        roles = np.kron(grid.reshape(nr, nc), np.ones((block, block), dtype=np.int8))[:H, :W]
-        kept = separate_roles(roles, w)
+        role = grid[corners]
+        kept = (role == role[0]).all(0)
         counts = np.stack(
-            [np.bincount(gt[kept & (roles == r)], minlength=n_labels)[1:] for r in (SUPPORT, QUERY)]
+            [np.bincount(labels[kept & (role[0] == r)], minlength=n_labels)[1:] for r in (SUPPORT, QUERY)]
         ).min(0)
         usable = counts >= min_count
         key = (int(usable.sum()), int(counts[usable].min()) if usable.any() else 0)
         if best_key is None or key > best_key:
-            best_key, best_roles = key, np.where(kept, roles, -1)
-    return best_roles
+            best_key, best_grid = key, grid
+    roles = np.kron(best_grid.reshape(nr, nc), np.ones((block, block), dtype=np.int8))[:H, :W]
+    return np.where(separate_roles(roles, w), roles, -1)
 
 
 class EpisodeSampler:

@@ -163,14 +163,17 @@ def test_one_layer_from_a_bitstring_ignores_the_qubo():
     np.testing.assert_allclose(p[0], p[1], atol=1e-12)  # two different problems, same samples
 
 
-def test_tuned_angles_transfer_to_new_problems():
-    qaoa = QAOA.tuned([banded(12, 4, 2, s) for s in range(8)])
+@pytest.mark.parametrize("start,depth", [("dicke", 1), ("bitstring", 2)])
+def test_tuned_angles_beat_random_subsets_on_new_problems(start, depth):
+    """Best of 30 shots against best of 30 random subsets, averaged over new problems."""
+    qaoa = QAOA.tuned([banded(12, 4, 2, s) for s in range(8)], depth=depth, start=start)
     assert qaoa.tuning_evaluations > 0
-    for seed in range(100, 120):
+    gain = []
+    for seed in range(100, 140):
         q = banded(12, 4, 2, seed)
-        masks, p = qaoa.probabilities(q)
-        e = q.energy(masks_to_bool(masks, 12))
-        assert p @ e < e.mean()
+        floor = make_solver("random", 30)(q, 1, np.random.default_rng(seed)).energy[0]
+        gain.append(floor - qaoa.solve(q, 30, rng=seed).energy[0])
+    assert np.mean(gain) > 0
 
 
 def test_all_masks_are_sorted_and_complete():

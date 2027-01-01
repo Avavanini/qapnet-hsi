@@ -128,3 +128,21 @@ def test_loading_hdf5_and_struct_mat_files(tmp_path):
     s = load_scene("chikusei", tmp_path)
     np.testing.assert_allclose(s.cube, cube, rtol=1e-6)
     np.testing.assert_array_equal(s.gt, gt)
+
+
+@pytest.mark.parametrize("units,scale", [("nm", 1000), ("um", 1)])
+def test_loading_envi_files(tmp_path, units, scale):
+    cube = np.random.default_rng(0).integers(0, 9000, (40, 30, 128)).astype("<i2")
+    gt = (np.arange(1200).reshape(40, 30) % 5).astype("u1")
+    wl = np.linspace(0.37, 1.01, 128)
+    for key, data, extra in [("cube", cube, ", ".join(f"{v * scale:.6f}" for v in wl)), ("gt", gt[..., None], "")]:
+        path = (tmp_path / SCENES["chikusei"][key]).with_suffix(".bsq")
+        path.write_bytes(data.transpose(2, 0, 1).tobytes())
+        header = (f"ENVI\ndescription = {{a = b,\n c}}\nsamples = 30\nlines = 40\nbands = {data.shape[2]}\n"
+                  f"header offset = 0\ndata type = {2 if key == 'cube' else 1}\ninterleave = bsq\nbyte order = 0\n")
+        path.with_suffix(".hdr").write_text(header + (f"wavelength = {{\n{extra}}}\n" if extra else ""))
+    s = load_scene("chikusei", tmp_path)
+    np.testing.assert_array_equal(s.cube, cube)
+    np.testing.assert_array_equal(s.gt, gt)
+    np.testing.assert_allclose(s.wavelengths, wl, atol=1e-5)
+    assert group_scene(s, 4).G == 4
